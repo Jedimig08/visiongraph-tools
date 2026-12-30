@@ -7,7 +7,7 @@ Stats are polled during the run (not after close), spread/brightness are
 sampled periodically, and CameraX fallback / mode mismatch / fake gray
 invalidate a cell instead of passing as real gray.
 """
-import argparse, json, statistics, sys, time, urllib.parse, urllib.request
+import argparse, json, statistics, sys, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, ".")
 import sources
 from corner_capture import MAX_GRAY_SPREAD, channel_spread
@@ -63,6 +63,7 @@ def main():
     p.add_argument("--fps", type=int, default=30)
     p.add_argument("--min-bright", type=float, default=0)
     p.add_argument("--torch", choices=["on","off"])
+    p.add_argument("--torch-delay", type=float, default=0, help="apply torch this many seconds after stream starts (sequence B)")
     p.add_argument("--label", default="")
     p.add_argument("--stall-timeout", type=float, default=10.0, help="max gap between frames before marking STALL")
     a = p.parse_args()
@@ -78,10 +79,14 @@ def main():
         if a.mode in ("mono", "gl"):
             url += f"&grayscale={a.mode}"
         src = sources.h264_source(url, grayscale=False)
-    if a.torch:
+    def apply_torch():
+        req=urllib.request.Request(a.hub_url.rstrip("/")+"/api/camera/control?torch="+("true" if a.torch=="on" else "false"), method="POST")
+        urllib.request.urlopen(req, timeout=5).read()
+    if a.torch and a.torch_delay>0:
+        threading.Timer(a.torch_delay, lambda: apply_torch()).start()
+    elif a.torch:
         try:
-            req=urllib.request.Request(a.hub_url.rstrip("/")+"/api/camera/control?torch="+("true" if a.torch=="on" else "false"), method="POST")
-            urllib.request.urlopen(req, timeout=5).read()
+            apply_torch()
         except Exception as e:
             print(json.dumps({"res":a.res,"mode":a.mode,"verdict":f"INVALID torch control failed {e}"})); return
     arrivals = []; spreads = []; brights = []

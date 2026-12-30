@@ -7,7 +7,7 @@ import argparse, json, subprocess, sys, time, multiprocessing
 def burn():
     x=0
     while True: x=(x+1)%1000000
-p=argparse.ArgumentParser(); p.add_argument('--hub-url',required=True); p.add_argument('--camera-id',required=True); p.add_argument('--cells',required=True); p.add_argument('--minutes',type=float,default=10); p.add_argument('--cell-seconds',type=float,default=120); p.add_argument('--cpu-load',type=int,default=0); p.add_argument('--torch'); p.add_argument('--min-bright',type=float,default=0); p.add_argument('--probe',default='sustained_probe.py')
+p=argparse.ArgumentParser(); p.add_argument('--hub-url',required=True); p.add_argument('--camera-id',required=True); p.add_argument('--cells',required=True); p.add_argument('--minutes',type=float,default=10); p.add_argument('--cell-seconds',type=float,default=120); p.add_argument('--cpu-load',type=int,default=0); p.add_argument('--torch'); p.add_argument('--torch-delay',type=float,default=0); p.add_argument('--min-bright',type=float,default=0); p.add_argument('--probe',default='sustained_probe.py')
 a=p.parse_args(); cells=[c.split(':') for c in a.cells.split(',')]
 ctx=multiprocessing.get_context('fork')
 workers=[ctx.Process(target=burn,daemon=True) for _ in range(a.cpu_load)]
@@ -17,7 +17,7 @@ try:
  while time.monotonic()<end:
   res,mode=cells[i%len(cells)]; i+=1
   cmd=[sys.executable,a.probe,'--hub-url',a.hub_url,'--camera-id',a.camera_id,'--res',res,'--mode',mode,'--warmup','5','--seconds',str(min(a.cell_seconds,max(10,end-time.monotonic()))),'--min-bright',str(a.min_bright),'--label',f'soak{i}']
-  if a.torch: cmd += ['--torch',a.torch]
+  if a.torch: cmd += ['--torch',a.torch,'--torch-delay',str(a.torch_delay)]
   print(json.dumps({'event':'cell_start','i':i,'res':res,'mode':mode,'t':time.time()}),flush=True)
   try:
    r=subprocess.run(cmd,capture_output=True,text=True,timeout=a.cell_seconds+60)
