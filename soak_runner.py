@@ -9,7 +9,8 @@ def burn():
     while True: x=(x+1)%1000000
 p=argparse.ArgumentParser(); p.add_argument('--hub-url',required=True); p.add_argument('--camera-id',required=True); p.add_argument('--cells',required=True); p.add_argument('--minutes',type=float,default=10); p.add_argument('--cell-seconds',type=float,default=120); p.add_argument('--cpu-load',type=int,default=0); p.add_argument('--torch'); p.add_argument('--min-bright',type=float,default=0); p.add_argument('--probe',default='sustained_probe.py')
 a=p.parse_args(); cells=[c.split(':') for c in a.cells.split(',')]
-workers=[multiprocessing.Process(target=burn,daemon=True) for _ in range(a.cpu_load)]
+ctx=multiprocessing.get_context('fork')
+workers=[ctx.Process(target=burn,daemon=True) for _ in range(a.cpu_load)]
 [w.start() for w in workers]
 end=time.monotonic()+a.minutes*60; i=0
 try:
