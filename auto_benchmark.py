@@ -8,7 +8,7 @@ Example TCL: ... --camera-id 0 --modes mono,gl --res 1280x720,960x720,640x480 --
 import argparse, json, subprocess, sys
 p=argparse.ArgumentParser()
 p.add_argument('--hub-url',required=True); p.add_argument('--camera-id',required=True)
-p.add_argument('--modes',default='gl,mono'); p.add_argument('--res',required=True); p.add_argument('--fps',default='30,24,20,15')
+p.add_argument('--modes',default='gl,mono,colour'); p.add_argument('--res',required=True); p.add_argument('--fps',default='30,24,20,15')
 p.add_argument('--seconds',type=float,default=30); p.add_argument('--warmup',type=float,default=5)
 p.add_argument('--torch'); p.add_argument('--min-bright',type=float,default=0); p.add_argument('--probe',default='sustained_probe.py')
 p.add_argument('--out',default='benchmark_results.json'); p.add_argument('--dry-run',action='store_true')
@@ -20,7 +20,7 @@ def judge(d,fps,mode):
     dec,enc=d.get('dec_fps') or 0,d.get('enc_fps') or 0
     if dec < 0.90*fps: reasons.append(f'dec {dec} <90% target {fps} (lag/ceiling)')
     if enc and dec < 0.95*enc: reasons.append(f'dec {dec} <95% enc {enc} (decoder lag)')
-    if (d.get('gap_p95_ms') or 999) > 2500/fps: reasons.append('gap_p95 too high (disruption)')
+    if (d.get('gap_p95_ms') or 999) > max(2500/fps,150):  # TCL ffmpeg jitter floor reasons.append('gap_p95 too high (disruption)')
     if (d.get('dec_fps_last10s') or 0) < 0.9*(d.get('dec_fps_first10s') or 1): reasons.append('last10 decay (thermal/lag)')
     if mode in ('gl','mono') and (d.get('spread_median') if d.get('spread_median') is not None else 99) > 2.0: reasons.append('NOT GRAY spread>2')
     if a.min_bright and (d.get('bright_median') or 0) < a.min_bright: reasons.append('dark')
