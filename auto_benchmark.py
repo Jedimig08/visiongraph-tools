@@ -42,7 +42,8 @@ for mode in a.modes.split(','):
     cell={'mode':mode,'res':res,'fps':fps,'dec_fps':d.get('dec_fps'),'enc_fps':d.get('enc_fps'),'spread':d.get('spread_median'),'bright':d.get('bright_median'),'gap_p95_ms':d.get('gap_p95_ms'),'valid':not reasons,'invalid_reasons':reasons,'score':(w*h*(d.get('dec_fps') or 0)) if not reasons else 0,'raw':d}
     cells.append(cell); print(json.dumps({k:v for k,v in cell.items() if k!='raw'}),flush=True)
 valid=[c for c in cells if c['valid']]
-best=max(valid,key=lambda c:c['score']) if valid else None
+gray=[c for c in valid if c['mode'] in ('gl','mono')]
+best=max(gray or valid,key=lambda c:c['score']) if valid else None  # real-gray preferred over colour
 print('\n| mode | res | fps | dec | enc | spread | bright | gap_p95 | verdict |')
 print('|---|---|---|---|---|---|---|---|---|')
 for c in cells: print(f"| {c['mode']} | {c['res']} | {c['fps']} | {c['dec_fps']} | {c['enc_fps']} | {c['spread']} | {c['bright']} | {c['gap_p95_ms']} | {'OK' if c['valid'] else 'INVALID '+'; '.join(c['invalid_reasons'])} |")
