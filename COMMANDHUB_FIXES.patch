@@ -1,0 +1,12 @@
+# Proposed CommandHub fixes, NOT pushed to main. Verify with logcat first.
+# 1 TCL torch lost: CameraManager calls pipeline.setFlashlight(true) right after
+# pipeline.start(), before capture session/requestBuilder exists.
+# Camera2H264Pipeline.updateRequest() returns false, state lost; startRepeating()
+# builder never sets FLASH_MODE. Fix: store flashlightEnabled in pipeline,
+# apply CONTROL_AE_MODE_ON + FLASH_MODE_TORCH/OFF in startRepeating builder,
+# setFlashlight stores state even if updateRequest fails.
+# 2 Galaxy crash IOException connection reset: h264 websocket send is caught,
+# but collectIntoBoundedQueue onOverflow close() runs in collector launch and
+# is unguarded; Ktor writer IOException may escape. Fix: runCatching around
+# onOverflow/close, log disconnect, never crash process for viewer reset.
+# Also guard SPS/PPS send already caught. Add uncaught handler logging only.

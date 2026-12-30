@@ -36,7 +36,7 @@ def verdict_for(mode, spread_max, st, enc, dec, stalled=False):
             return f"INVALID NOT GRAY spread_max {spread_max:.1f}"
         if reported and reported != mode:
             return f"INVALID mode mismatch stats={reported}"
-    if mode == "colour" and reported and reported != "color":
+    if mode == "colour" and reported and reported not in ("color","off"):
         return f"INVALID mode mismatch stats={reported}"
     if not st:
         return "INVALID stats unavailable"
@@ -61,6 +61,9 @@ def main():
     p.add_argument("--warmup", type=float, default=5.0)
     p.add_argument("--seconds", type=float, default=60.0)
     p.add_argument("--fps", type=int, default=30)
+    p.add_argument("--min-bright", type=float, default=0)
+    p.add_argument("--torch", choices=["on","off"])
+    p.add_argument("--label", default="")
     p.add_argument("--stall-timeout", type=float, default=10.0, help="max gap between frames before marking STALL")
     a = p.parse_args()
     base = a.hub_url.rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
@@ -75,6 +78,12 @@ def main():
         if a.mode in ("mono", "gl"):
             url += f"&grayscale={a.mode}"
         src = sources.h264_source(url, grayscale=False)
+    if a.torch:
+        try:
+            req=urllib.request.Request(a.hub_url.rstrip("/")+"/api/camera/control?torch="+("true" if a.torch=="on" else "false"), method="POST")
+            urllib.request.urlopen(req, timeout=5).read()
+        except Exception as e:
+            print(json.dumps({"res":a.res,"mode":a.mode,"verdict":f"INVALID torch control failed {e}"})); return
     arrivals = []; spreads = []; brights = []
     first = None; measure_start = None; warm = 0
     st = {}; last_stats_at = 0.0; stalled = False; last_frame_at = None
@@ -118,8 +127,11 @@ def main():
     gaps = [b - a_ for a_, b in zip(arrivals, arrivals[1:])]
     spread_max = max(spreads) if spreads else None
     verdict = verdict_for(a.mode, spread_max, st, enc, dec, stalled)
+    if len(arrivals) < 2: verdict = "INVALID empty/short run"
+    bright_med = statistics.median(brights) if brights else None
+    if a.min_bright and (bright_med is None or bright_med < a.min_bright): verdict = f"INVALID dark bright_median={bright_med} < {a.min_bright}"
     print(json.dumps({
-        "res": a.res, "mode": a.mode, "warmup_frames_discarded": warm,
+        "label": a.label, "res": a.res, "mode": a.mode, "torch": a.torch, "stats": st, "warmup_frames_discarded": warm,
         "frames": len(arrivals), "elapsed": round(elapsed, 3),
         "enc_fps": enc, "dec_fps": round(dec, 2),
         "dec_fps_first10s": window_fps(arrivals, arrivals[0], arrivals[0] + 10) if arrivals else None,
