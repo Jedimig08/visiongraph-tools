@@ -1,0 +1,65 @@
+From 416bd5ee0a111f3e8b7a312351e006f06318b2f6 Mon Sep 17 00:00:00 2001
+From: Jorge Muse <jorge-muse@visiongraph-tools>
+Date: Wed, 30 Dec 2026 22:24:09 +0000
+Subject: [PATCH] Disable ws ping and swallow client connection resets
+
+---
+ .../java/com/commandhub/viewmodel/network.kt  | 26 ++++++++++++++++++-
+ 1 file changed, 25 insertions(+), 1 deletion(-)
+
+diff --git a/app/src/main/java/com/commandhub/viewmodel/network.kt b/app/src/main/java/com/commandhub/viewmodel/network.kt
+index 523f0ac..1b12f41 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/network.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/network.kt
+@@ -42,6 +42,7 @@ import kotlinx.coroutines.CoroutineScope
+ import kotlinx.serialization.Serializable
+ import java.io.IOException
+ import java.util.Collections
++import kotlin.time.Duration
+ import kotlin.time.Duration.Companion.seconds
+ 
+ @Serializable
+@@ -83,8 +84,31 @@ class DashboardServer(
+     private val registeredEndpoints =
+         Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+ 
++    companion object {
++        @Volatile private var guardInstalled = false
++        // Ktor ws-pinger runs on Dispatchers.IO standalone, outside the
++        // server parent context, so its IOException escapes coroutines
++        // entirely (TCL crash 2026-12-30 after supervisor guard).
++        // Swallow only connection-reset IOExceptions; delegate the rest.
++        fun installConnectionResetGuard() {
++            if (guardInstalled) return
++            guardInstalled = true
++            val previous = Thread.getDefaultUncaughtExceptionHandler()
++            Thread.setDefaultUncaughtExceptionHandler { thread, e ->
++                val cause = generateSequence(e) { it.cause }.firstOrNull { it is IOException }
++                if (cause != null && (cause.message?.contains("Connection reset") == true ||
++                        cause.message?.contains("Broken pipe") == true)) {
++                    Log.w("DashboardServer", "Swallowed client reset on ${thread.name}: ${cause.message}")
++                } else {
++                    previous?.uncaughtException(thread, e)
++                }
++            }
++        }
++    }
++
+     @SuppressLint("WakelockTimeout")
+     fun start() {
++        installConnectionResetGuard()
+         registeredEndpoints.clear()
+ 
+         // Hook up privacy state changes to immediate stream/hardware teardowns.
+@@ -147,7 +171,7 @@ class DashboardServer(
+                 installPrivacyInterceptor(privacyManager)
+                 install(ContentNegotiation) { json() }
+                 install(WebSockets) {
+-                    pingPeriod = 20.seconds
++                    pingPeriod = Duration.ZERO // ws-pinger IOException crash; viewer liveness via frame flow
+                     timeout = 40.seconds
+                     maxFrameSize = 10 * 1024 * 1024L
+                     masking = false
+-- 
+2.43.0
+
