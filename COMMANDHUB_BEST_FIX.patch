@@ -1,0 +1,72 @@
+From 099fdc148764a9c8825eb248fc915a30bbfc6569 Mon Sep 17 00:00:00 2001
+From: Jorge Muse <jorge-muse@visiongraph-tools>
+Date: Wed, 30 Dec 2026 22:28:23 +0000
+Subject: [PATCH] Upgrade Ktor 3.6.2 (KTOR-8008), restore ws ping, drop reset
+ bandage
+
+---
+ .../java/com/commandhub/viewmodel/network.kt  | 25 +------------------
+ gradle/libs.versions.toml                     |  2 +-
+ 2 files changed, 2 insertions(+), 25 deletions(-)
+
+diff --git a/app/src/main/java/com/commandhub/viewmodel/network.kt b/app/src/main/java/com/commandhub/viewmodel/network.kt
+index 1b12f41..7b76cb6 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/network.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/network.kt
+@@ -84,31 +84,8 @@ class DashboardServer(
+     private val registeredEndpoints =
+         Collections.synchronizedList(mutableListOf<Pair<String, String>>())
+ 
+-    companion object {
+-        @Volatile private var guardInstalled = false
+-        // Ktor ws-pinger runs on Dispatchers.IO standalone, outside the
+-        // server parent context, so its IOException escapes coroutines
+-        // entirely (TCL crash 2026-12-30 after supervisor guard).
+-        // Swallow only connection-reset IOExceptions; delegate the rest.
+-        fun installConnectionResetGuard() {
+-            if (guardInstalled) return
+-            guardInstalled = true
+-            val previous = Thread.getDefaultUncaughtExceptionHandler()
+-            Thread.setDefaultUncaughtExceptionHandler { thread, e ->
+-                val cause = generateSequence(e) { it.cause }.firstOrNull { it is IOException }
+-                if (cause != null && (cause.message?.contains("Connection reset") == true ||
+-                        cause.message?.contains("Broken pipe") == true)) {
+-                    Log.w("DashboardServer", "Swallowed client reset on ${thread.name}: ${cause.message}")
+-                } else {
+-                    previous?.uncaughtException(thread, e)
+-                }
+-            }
+-        }
+-    }
+-
+     @SuppressLint("WakelockTimeout")
+     fun start() {
+-        installConnectionResetGuard()
+         registeredEndpoints.clear()
+ 
+         // Hook up privacy state changes to immediate stream/hardware teardowns.
+@@ -171,7 +148,7 @@ class DashboardServer(
+                 installPrivacyInterceptor(privacyManager)
+                 install(ContentNegotiation) { json() }
+                 install(WebSockets) {
+-                    pingPeriod = Duration.ZERO // ws-pinger IOException crash; viewer liveness via frame flow
++                    pingPeriod = 20.seconds // KTOR-8008 uncaught ws-pinger fixed in Ktor 3.6.1+
+                     timeout = 40.seconds
+                     maxFrameSize = 10 * 1024 * 1024L
+                     masking = false
+diff --git a/gradle/libs.versions.toml b/gradle/libs.versions.toml
+index c5c22cf..5552a11 100644
+--- a/gradle/libs.versions.toml
++++ b/gradle/libs.versions.toml
+@@ -11,7 +11,7 @@ composeBom = "2026.02.01"
+ foundationLayout = "1.10.4"
+ foundationLayoutVersion = "1.10.4"
+ foundation = "1.10.4"
+-ktor = "3.0.0"
++ktor = "3.6.2"
+ usbSerial = "3.10.0"
+ androidx-camera = "1.4.1"
+ 
+-- 
+2.43.0
+
