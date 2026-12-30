@@ -20,7 +20,7 @@ def judge(d,fps,mode):
     dec,enc=d.get('dec_fps') or 0,d.get('enc_fps') or 0
     if dec < 0.90*fps: reasons.append(f'dec {dec} <90% target {fps} (lag/ceiling)')
     if enc and dec < 0.95*enc: reasons.append(f'dec {dec} <95% enc {enc} (decoder lag)')
-    if (d.get('gap_p95_ms') or 999) > max(2500/fps,150):  # TCL ffmpeg jitter floor reasons.append('gap_p95 too high (disruption)')
+    if (d.get('gap_p95_ms') or 999) > max(2500/fps,150): reasons.append('gap_p95 too high (disruption)')
     if (d.get('dec_fps_last10s') or 0) < 0.9*(d.get('dec_fps_first10s') or 1): reasons.append('last10 decay (thermal/lag)')
     if mode in ('gl','mono') and (d.get('spread_median') if d.get('spread_median') is not None else 99) > 2.0: reasons.append('NOT GRAY spread>2')
     if a.min_bright and (d.get('bright_median') or 0) < a.min_bright: reasons.append('dark')
