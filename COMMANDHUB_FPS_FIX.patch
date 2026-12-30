@@ -1,0 +1,101 @@
+diff --git a/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt b/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
+index 82e55b8..4243d43 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
+@@ -206,7 +206,7 @@ class Camera2H264Pipeline(
+                 val thread = HandlerThread("gl-gray").apply { start() }
+                 glThread = thread
+                 val glHandler = Handler(thread.looper)
+-                val renderer = GlGrayRenderer(width, height, activeSurface, glHandler)
++                val renderer = GlGrayRenderer(width, height, activeSurface, glHandler, fps)
+                 val latch = java.util.concurrent.CountDownLatch(1)
+                 var ok = false
+                 glHandler.post { ok = renderer.init(); latch.countDown() }
+@@ -330,6 +330,11 @@ class Camera2H264Pipeline(
+                 addTarget(cameraTargetSurface ?: inputSurface!!)
+                 set(CaptureRequest.CONTROL_MODE, CaptureRequest.CONTROL_MODE_AUTO)
+                 set(CaptureRequest.CONTROL_AE_TARGET_FPS_RANGE, aeFpsRange)
++                if (aeFpsRange.upper > fps) {
++                    // AE range 7-30 alone runs at 30 when 20 asked.
++                    // Cap sensor frame duration to requested fps.
++                    set(CaptureRequest.SENSOR_FRAME_DURATION, 1_000_000_000L / fps)
++                }
+                 set(CaptureRequest.CONTROL_AF_MODE, CaptureRequest.CONTROL_AF_MODE_CONTINUOUS_VIDEO)
+                 // Raw-ish edges for subpixel fitting: no HAL
+                 // sharpening/denoise, no stabilisation warping.
+diff --git a/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt b/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
+index 98c8543..559b4e7 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
+@@ -158,19 +158,25 @@ data class CameraCapabilities(
+ 
+ internal fun selectAeFpsRange(available: Collection<FpsRange>, fps: Int): FpsRange? {
+     if (available.isEmpty()) return null
++    // Exact range first, then range capped at fps, then narrowest
++    // containing range. A containing range like 7-30 does NOT cap
++    // at 20 by itself: pipeline adds SENSOR_FRAME_DURATION then.
+     return available.minWithOrNull(
+         compareBy<FpsRange> { range ->
+-            if (fps >= range.lower && fps <= range.upper) 0 else 1
+-        }.thenBy { range ->
+-            if (fps >= range.lower && fps <= range.upper) {
+-                range.upper - range.lower
+-            } else {
+-                minOf(abs(range.lower - fps), abs(range.upper - fps))
++            when {
++                range.lower == fps && range.upper == fps -> 0
++                range.upper == fps && fps >= range.lower -> 1
++                fps >= range.lower && fps <= range.upper -> 2
++                else -> 3
+             }
+-        }
++        }.thenBy { minOf(abs(it.lower - fps), abs(it.upper - fps)) }
++            .thenBy { it.upper - it.lower }
+     )
+ }
+ 
++internal fun needsFrameDurationCap(range: FpsRange?, fps: Int): Boolean =
++    range != null && range.upper > fps
++
+ internal fun supportsCamera2SurfacePath(
+     capabilities: CameraCapabilities,
+     width: Int,
+diff --git a/app/src/main/java/com/commandhub/viewmodel/GlGrayRenderer.kt b/app/src/main/java/com/commandhub/viewmodel/GlGrayRenderer.kt
+index cef53cf..1ae5c8a 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/GlGrayRenderer.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/GlGrayRenderer.kt
+@@ -26,6 +26,7 @@ class GlGrayRenderer(
+     private val height: Int,
+     private val encoderSurface: Surface,
+     private val handler: Handler,
++    private val maxFps: Int = 0,
+ ) {
+     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
+@@ -176,12 +177,26 @@ class GlGrayRenderer(
+         }
+     private val texMatrix = FloatArray(16)
+ 
++    private var lastRenderedTs = 0L
+     private fun drawFrame() {
+         if (released) return
+         val st = surfaceTexture ?: return
++        // FPS cap: AE range may not cap (Galaxy 7-30 at 20fps).
++        // Drop frames by sensor timestamp before encoder.
++        if (maxFps > 0 && lastRenderedTs > 0) {
++            val minIntervalNs = (1_000_000_000L / maxFps) * 9 / 10
++            // peek timestamp via updateTexImage in draw below;
++            // SurfaceTexture.timestamp valid after update, so
++            // check there instead
++        }
+         try {
+             EGL14.eglMakeCurrent(eglDisplay, eglSurface, eglSurface, eglContext)
+             st.updateTexImage()
++            if (maxFps > 0) {
++                val interval = 1_000_000_000L / maxFps
++                if (lastRenderedTs > 0 && st.timestamp < lastRenderedTs + interval - interval / 10) return
++                lastRenderedTs = if (lastRenderedTs == 0L || st.timestamp - lastRenderedTs > interval * 2) st.timestamp else lastRenderedTs + interval
++            }
+             st.getTransformMatrix(texMatrix)
+             GLES20.glViewport(0, 0, width, height)
+             GLES20.glUseProgram(program)
