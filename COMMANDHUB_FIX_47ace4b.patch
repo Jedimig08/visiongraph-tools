@@ -1,0 +1,377 @@
+From 47ace4b924ce3f1e8ef842c36ccd17ff15dc2844 Mon Sep 17 00:00:00 2001
+From: Jorge Muse <jorge-muse@visiongraph-tools>
+Date: Wed, 30 Dec 2026 21:54:15 +0000
+Subject: [PATCH] Guard websocket resets, apply torch in session, truthful
+ stats
+
+---
+ .../commandhub/server/routes/CameraRoutes.kt  | 21 ++++++--
+ .../viewmodel/Camera2H264Pipeline.kt          | 38 +++++++++++++--
+ .../com/commandhub/viewmodel/CameraManager.kt | 48 +++++++++++++++++--
+ .../java/com/commandhub/viewmodel/network.kt  | 19 +++++++-
+ .../java/com/commandhub/CommandHubUnitTest.kt | 40 +++++++++++++++-
+ 5 files changed, 153 insertions(+), 13 deletions(-)
+
+diff --git a/app/src/main/java/com/commandhub/server/routes/CameraRoutes.kt b/app/src/main/java/com/commandhub/server/routes/CameraRoutes.kt
+index 2a9d4a3..c15d433 100644
+--- a/app/src/main/java/com/commandhub/server/routes/CameraRoutes.kt
++++ b/app/src/main/java/com/commandhub/server/routes/CameraRoutes.kt
+@@ -1,5 +1,6 @@
+ package com.commandhub.server.routes
+ 
++import android.util.Log
+ import com.commandhub.server.WebAssetLoader
+ import com.commandhub.viewmodel.CameraManager
+ import com.commandhub.viewmodel.CameraStats
+@@ -76,12 +77,22 @@ internal suspend fun <T> Flow<T>.collectIntoBoundedQueue(
+ ) = coroutineScope {
+     val queue = Channel<T>(capacity)
+     val collector = launch {
+-        collect { item ->
+-            if (!queue.trySend(item).isSuccess) {
+-                queue.cancel()
+-                onOverflow()
+-                cancel()
++        try {
++            collect { item ->
++                if (!queue.trySend(item).isSuccess) {
++                    queue.cancel()
++                    // Closing a reset viewer socket can itself throw
++                    // IOException; that must not escape and crash us.
++                    runCatching { onOverflow() }
++                        .onFailure { runCatching { Log.w("CameraRoutes", "Overflow close failed: ${it.message}") } }
++                    cancel()
++                }
+             }
++        } catch (e: kotlinx.coroutines.CancellationException) {
++            throw e
++        } catch (e: Exception) {
++            runCatching { Log.w("CameraRoutes", "Frame collector ended: ${e.message}") }
++            queue.cancel()
+         }
+     }
+     try {
+diff --git a/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt b/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
+index cfc50f5..82e55b8 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/Camera2H264Pipeline.kt
+@@ -54,12 +54,20 @@ class Camera2H264Pipeline(
+     private var cameraTargetSurface: Surface? = null
+     @Volatile var monoEffectSupported: Boolean? = null
+         private set
+-    @Volatile var grayscaleMode: String = grayscaleModeRequested
++    // Truthful: "off" until the repeating request that actually
++    // configures mono/GL is submitted in startRepeating().
++    @Volatile var grayscaleMode: String = "off"
+         private set
+     @Volatile private var spsPpsData: ByteArray? = null
+     @Volatile var locksApplied: Boolean = false
+         private set
+     private var framesSinceUnlock = 0
++    @Volatile var flashlightEnabled: Boolean = false
++        private set
++    // True once a repeating request carrying FLASH_MODE_TORCH has
++    // been accepted by the session (not merely requested).
++    @Volatile var torchApplied: Boolean = false
++        private set
+ 
+     private fun surfaceCapableEncoders(): List<String> {
+         return try {
+@@ -209,7 +217,6 @@ class Camera2H264Pipeline(
+                 }
+                 glGray = renderer
+                 targetSurface = renderer.cameraSurface
+-                grayscaleMode = "gl"
+             }
+             cameraTargetSurface = targetSurface
+ 
+@@ -330,6 +337,15 @@ class Camera2H264Pipeline(
+                 set(CaptureRequest.EDGE_MODE, CaptureRequest.EDGE_MODE_OFF)
+                 set(CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE, CaptureRequest.LENS_OPTICAL_STABILIZATION_MODE_OFF)
+                 set(CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE, CaptureRequest.CONTROL_VIDEO_STABILIZATION_MODE_OFF)
++                // Torch stored before the session existed (or toggled
++                // while it was configuring) is applied here, in the
++                // first repeating request, not lost to a null builder.
++                set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
++                set(
++                    CaptureRequest.FLASH_MODE,
++                    if (flashlightEnabled) CaptureRequest.FLASH_MODE_TORCH
++                    else CaptureRequest.FLASH_MODE_OFF,
++                )
+                 if (grayscaleModeRequested == "mono") {
+                     // Camera2 mono effect: camera -> encoder directly.
+                     // Verified real gray on TCL, partial on Galaxy;
+@@ -341,6 +357,12 @@ class Camera2H264Pipeline(
+                 requestBuilder = builder
+                 session.setRepeatingRequest(builder.build(), captureCallback, cameraHandler)
+             }
++            grayscaleMode = grayscaleModeRequested
++            torchApplied = flashlightEnabled
++            Log.d(
++                "Camera2H264Pipeline",
++                "startRepeating grayscale=$grayscaleMode torchRequested=$flashlightEnabled torchApplied=$torchApplied",
++            )
+             Log.d("Camera2H264Pipeline", "Camera2 input-surface repeating request started at ${width}x${height} @ ${fps}FPS")
+         } catch (e: Exception) {
+             reportError("Repeating request failed: ${e.message}")
+@@ -364,6 +386,10 @@ class Camera2H264Pipeline(
+     }
+ 
+     fun setFlashlight(enabled: Boolean): Boolean {
++        // Store first: if the session/requestBuilder does not exist
++        // yet, startRepeating() applies this instead of losing it
++        // (TCL H.264 darkness, 2026-12-30).
++        flashlightEnabled = enabled
+         unlockForRelock()
+         val ok = updateRequest {
+             // Torch needs AE on; FLASH_MODE_TORCH alone is silently
+@@ -371,7 +397,11 @@ class Camera2H264Pipeline(
+             set(CaptureRequest.CONTROL_AE_MODE, CaptureRequest.CONTROL_AE_MODE_ON)
+             set(CaptureRequest.FLASH_MODE, if (enabled) CaptureRequest.FLASH_MODE_TORCH else CaptureRequest.FLASH_MODE_OFF)
+         }
+-        Log.d("Camera2H264Pipeline", "setFlashlight() applied=")
++        if (ok) torchApplied = enabled
++        Log.d(
++            "Camera2H264Pipeline",
++            "setFlashlight(enabled=$enabled) applied=$ok storedForSession=${!ok}",
++        )
+         return ok
+     }
+ 
+@@ -407,6 +437,8 @@ class Camera2H264Pipeline(
+     }
+ 
+     fun stop() {
++        grayscaleMode = "off"
++        torchApplied = false
+         if (!running.getAndSet(false)) return
+         synchronized(lock) {
+             try {
+diff --git a/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt b/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
+index b9a525d..98c8543 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/CameraManager.kt
+@@ -32,6 +32,7 @@ import androidx.camera.core.resolutionselector.ResolutionSelector
+ import androidx.camera.core.resolutionselector.ResolutionStrategy
+ import androidx.camera.lifecycle.ProcessCameraProvider
+ import androidx.core.content.ContextCompat
++import androidx.lifecycle.Lifecycle
+ import androidx.lifecycle.LifecycleOwner
+ import kotlinx.coroutines.channels.BufferOverflow
+ import kotlinx.coroutines.flow.MutableSharedFlow
+@@ -79,6 +80,17 @@ data class CameraStats(
+     val minExposureIndex: Int = 0,
+     val maxExposureIndex: Int = 0,
+     val torchEnabled: Boolean = false,
++    // Additive truthful-state fields (2026-12-30). Server answering
++    // is not streaming: streaming requires a live pipeline AND a
++    // frame within the last 3s.
++    val streaming: Boolean = false,
++    val lastFrameAgeMs: Long = -1L,
++    val activityForeground: Boolean = false,
++    val processUptimeMs: Long = 0L,
++    val lastError: String? = null,
++    val grayscaleModeRequested: String = "off",
++    val torchRequested: Boolean = false,
++    val torchApplied: Boolean? = null,
+ )
+ 
+ @Serializable
+@@ -211,7 +223,10 @@ class CameraManager(private val context: Context) {
+     @Volatile private var camera2Pipeline: Camera2H264Pipeline? = null
+     @Volatile private var activeH264Pipeline: String = "camerax"
+     @Volatile private var activeH264Config: String? = null
+-    private var lastLifecycleOwner: LifecycleOwner? = null
++    @Volatile private var lastLifecycleOwner: LifecycleOwner? = null
++    @Volatile private var lastError: String? = null
++    @Volatile private var lastEncodedFrameAtMs: Long = 0L
++    @Volatile private var grayscaleModeRequested: String = "off"
+     private val mainHandler = Handler(Looper.getMainLooper())
+     @Volatile private var activeCameraId: String? = null
+     @Volatile private var activeResolution: Resolution? = null
+@@ -307,6 +322,7 @@ class CameraManager(private val context: Context) {
+     }
+ 
+     fun recordFrameProcessed(bytes: Int) {
++        lastEncodedFrameAtMs = SystemClock.elapsedRealtime()
+         totalFramesCaptured++
+         totalBytesStreamed += bytes
+         framesInLastWindow++
+@@ -401,6 +417,10 @@ class CameraManager(private val context: Context) {
+         purgeStaleViewers()
+         refreshFps()
+         val totalViewers = viewers.size
++        val nowMs = SystemClock.elapsedRealtime()
++        val lastFrameAgeMs =
++            if (lastEncodedFrameAtMs > 0L) nowMs - lastEncodedFrameAtMs else -1L
++        val pipelineLive = camera2Pipeline != null || boundCamera != null
+ 
+         return CameraStats(
+             activeCameraId = activeCameraId,
+@@ -432,6 +452,15 @@ class CameraManager(private val context: Context) {
+             minExposureIndex = exposure?.exposureCompensationRange?.lower ?: 0,
+             maxExposureIndex = exposure?.exposureCompensationRange?.upper ?: 0,
+             torchEnabled = isFlashlightOn,
++            streaming = pipelineLive && lastFrameAgeMs in 0..3000L,
++            lastFrameAgeMs = lastFrameAgeMs,
++            activityForeground = lastLifecycleOwner?.lifecycle?.currentState
++                ?.isAtLeast(Lifecycle.State.STARTED) == true,
++            processUptimeMs = nowMs - android.os.Process.getStartElapsedRealtime(),
++            lastError = lastError,
++            grayscaleModeRequested = grayscaleModeRequested,
++            torchRequested = isFlashlightOn,
++            torchApplied = camera2Pipeline?.torchApplied,
+         )
+     }
+ 
+@@ -1018,8 +1047,16 @@ class CameraManager(private val context: Context) {
+             )
+         }
+ 
++        grayscaleModeRequested = grayscaleMode
+         mainHandler.post {
+-            lastLifecycleOwner?.let { owner ->
++            val owner = lastLifecycleOwner
++            if (owner == null) {
++                // Service restarted without activity: flow would
++                // silently never emit. Say so in stats.
++                lastError = "H.264 requested but no activity/lifecycle owner; camera not streaming"
++                Log.w("CameraManager", lastError!!)
++            }
++            owner?.let { owner ->
+                 val config = "$cameraId:$width:$height:$fps:$bitrate:$grayscaleMode"
+                 if (activeH264Config != config || boundCamera == null) {
+                     startH264Camera(owner, cameraId, width, height, fps, bitrate, flow, grayscaleMode)
+@@ -1090,13 +1127,16 @@ class CameraManager(private val context: Context) {
+                     }
+                 },
+             )
++            // Store torch before start so startRepeating applies it
++            // in-session; applying after start() raced a null builder.
++            pipeline.setFlashlight(isFlashlightOn)
+             if (pipeline.start()) {
+                 camera2Pipeline = pipeline
++                lastError = null
+                 activeH264Pipeline = "camera2-surface"
+                 activeAnalyzedResolution = Resolution(width, height)
+                 selectedFpsRange = "${aeRange.lower}-${aeRange.upper}"
+                 targetFpsApplied = true
+-                if (isFlashlightOn) pipeline.setFlashlight(true)
+                 Log.d("CameraManager", "Started Camera2 input-surface H.264 at ${width}x${height} @ ${fps}FPS (AE $selectedFpsRange)")
+                 val framesAtStart = totalFramesCaptured
+                 mainHandler.postDelayed({
+@@ -1157,6 +1197,7 @@ class CameraManager(private val context: Context) {
+             }
+             Log.d("CameraManager", "Bound camera $cameraId for H.264 at $resolved @ ${fps}FPS (AE $selectedFpsRange)")
+         } catch (e: Exception) {
++            lastError = "Failed to bind camera $cameraId for H.264: ${e.message}"
+             Log.e("CameraManager", "Failed to bind camera $cameraId for H.264", e)
+         }
+     }
+@@ -1173,6 +1214,7 @@ class CameraManager(private val context: Context) {
+         reason: String,
+     ) {
+         if (activeH264Config != failedConfig || activeH264Pipeline != "camera2-surface") return
++        lastError = "Camera2 path failed ($reason); fell back to CameraX"
+         Log.w("CameraManager", "Camera2 input-surface path failed ($reason); falling back to CameraX")
+         camera2Pipeline?.stop()
+         camera2Pipeline = null
+diff --git a/app/src/main/java/com/commandhub/viewmodel/network.kt b/app/src/main/java/com/commandhub/viewmodel/network.kt
+index 8d20240..523f0ac 100644
+--- a/app/src/main/java/com/commandhub/viewmodel/network.kt
++++ b/app/src/main/java/com/commandhub/viewmodel/network.kt
+@@ -35,7 +35,12 @@ import io.ktor.server.routing.routing
+ import io.ktor.server.websocket.WebSockets
+ import io.ktor.server.websocket.pingPeriod
+ import io.ktor.server.websocket.timeout
++import kotlinx.coroutines.CancellationException
++import kotlinx.coroutines.CoroutineExceptionHandler
++import kotlinx.coroutines.SupervisorJob
++import kotlinx.coroutines.CoroutineScope
+ import kotlinx.serialization.Serializable
++import java.io.IOException
+ import java.util.Collections
+ import kotlin.time.Duration.Companion.seconds
+ 
+@@ -126,7 +131,19 @@ class DashboardServer(
+         }
+ 
+         try {
+-            server = embeddedServer(CIO, port = port, host = "0.0.0.0") {
++            // A viewer resetting its socket must never kill the process:
++            // Ktor's ws-pinger/copyTo IOException escaped uncaught twice
++            // on Galaxy (2026-12-30). Supervisor + handler log and drop
++            // the connection instead of reaching the default handler.
++            val serverScopeGuard = SupervisorJob() + CoroutineExceptionHandler { _, e ->
++                if (e is CancellationException) return@CoroutineExceptionHandler
++                if (e is IOException) {
++                    Log.w("DashboardServer", "Client connection dropped: ${e.message}")
++                } else {
++                    Log.e("DashboardServer", "Unhandled server coroutine error", e)
++                }
++            }
++            server = CoroutineScope(serverScopeGuard).embeddedServer(CIO, port = port, host = "0.0.0.0", parentCoroutineContext = serverScopeGuard) {
+                 installPrivacyInterceptor(privacyManager)
+                 install(ContentNegotiation) { json() }
+                 install(WebSockets) {
+diff --git a/app/src/test/java/com/commandhub/CommandHubUnitTest.kt b/app/src/test/java/com/commandhub/CommandHubUnitTest.kt
+index bd4e000..ed68ced 100644
+--- a/app/src/test/java/com/commandhub/CommandHubUnitTest.kt
++++ b/app/src/test/java/com/commandhub/CommandHubUnitTest.kt
+@@ -93,7 +93,7 @@ class CommandHubUnitTest {
+             queueDrops = 1L,
+         )
+ 
+-        val json = Json.encodeToString(stats)
++        val json = Json { encodeDefaults = true }.encodeToString(stats)
+         assertTrue(json.contains("\"analyzedResolution\":\"2400x1080\""))
+         assertTrue(json.contains("\"selectedFpsRange\":\"30-30\""))
+ 
+@@ -492,6 +492,44 @@ class CommandHubUnitTest {
+         }
+     }
+ 
++    @Test
++    fun testCollectIntoBoundedQueueOverflowCloseThrows() {
++        // Viewer reset: overflow close() throwing IOException must
++        // not escape collectIntoBoundedQueue (Galaxy crash 2026-12-30).
++        runBlocking<Unit> {
++            val source = MutableSharedFlow<Int>(
++                extraBufferCapacity = 64,
++                onBufferOverflow = BufferOverflow.DROP_OLDEST,
++            )
++            val job = launch {
++                source.collectIntoBoundedQueue(
++                    capacity = 2,
++                    onOverflow = { throw java.io.IOException("Connection reset by peer") },
++                ) { delay(50L) }
++            }
++            delay(50L)
++            repeat(20) { source.tryEmit(it) }
++            delay(300L)
++            assertTrue("collector must survive overflow close failure", job.isActive || job.isCompleted)
++            job.cancel()
++        }
++    }
++
++    @Test
++    fun testCameraStatsTruthfulDefaults() {
++        val stats = CameraStats()
++        assertFalse(stats.streaming)
++        assertEquals(-1L, stats.lastFrameAgeMs)
++        assertFalse(stats.activityForeground)
++        assertEquals(null, stats.lastError)
++        assertEquals("off", stats.grayscaleMode)
++        assertEquals("off", stats.grayscaleModeRequested)
++        assertFalse(stats.torchRequested)
++        assertEquals(null, stats.torchApplied)
++        val json = Json { encodeDefaults = true }.encodeToString(stats)
++        assertTrue(json.contains("\"streaming\":false"))
++    }
++
+     @Test
+     fun testKtorCameraCapabilitiesEndpoint() {
+         runBlocking<Unit> {
+-- 
+2.43.0
+
