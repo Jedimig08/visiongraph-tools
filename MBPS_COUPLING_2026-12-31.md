@@ -28,3 +28,4 @@ frame_period=1000/decoded_fps; warn=min(100,2*period); max=min(150,3*period,erro
 20fps warn100 max150; 30 warn67 max100; 40 warn50 max75; 15 capped 100/150.
 Age p95<=warn, age max<=max. Gap p95<=1.5*period, gap max<=3*period/cap. Worse invalid + dead-man stop.
 Hybrid: FPS-scaled with absolute caps. Design only, no main/machine.json yet.
+Miguel accepted provisional hybrid above. Frame-age method: check timestamps.
