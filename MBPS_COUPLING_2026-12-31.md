@@ -22,3 +22,9 @@ Galaxy CommandHub LOW_MEMORY kills 15:07/15:28/15:44 during raw+32Mbps test; Ter
 4. Score: prefer real gray, highest res, then fps, Mbps at precision knee (lowest within tolerance), never max Mbps.
 5. Write per-camera config: camera_id, mode, res, fps, bitrate_mbps, evidence cells, date, phone.
 6. Re-run triggers: phone/camera/app change, crash log entry.
+
+## Staleness FPS-scaled (Miguel)
+frame_period=1000/decoded_fps; warn=min(100,2*period); max=min(150,3*period,error/speed*1000 if known)
+20fps warn100 max150; 30 warn67 max100; 40 warn50 max75; 15 capped 100/150.
+Age p95<=warn, age max<=max. Gap p95<=1.5*period, gap max<=3*period/cap. Worse invalid + dead-man stop.
+Hybrid: FPS-scaled with absolute caps. Design only, no main/machine.json yet.
