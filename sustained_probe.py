@@ -7,7 +7,7 @@ Stats are polled during the run (not after close), spread/brightness are
 sampled periodically, and CameraX fallback / mode mismatch / fake gray
 invalidate a cell instead of passing as real gray.
 """
-import argparse, json, statistics, sys, threading, time, urllib.parse, urllib.request
+import argparse, datetime, json, platform, socket, statistics, sys, threading, time, urllib.parse, urllib.request
 sys.path.insert(0, ".")
 import sources
 from corner_capture import MAX_GRAY_SPREAD, channel_spread
@@ -91,7 +91,17 @@ def main():
             print(json.dumps({"res":a.res,"mode":a.mode,"verdict":f"INVALID torch control failed {e}"})); return
     arrivals = []; spreads = []; brights = []
     first = None; measure_start = None; warm = 0
-    st = {}; last_stats_at = 0.0; stalled = False; last_frame_at = None
+    st = {}; stalled = False; last_frame_at = None
+    stats_history = []; stop_poll = threading.Event()
+    def poll_stats():
+        nonlocal st
+        while not stop_poll.is_set():
+            fetched = stats(a.hub_url)
+            if fetched:
+                st = fetched
+                stats_history.append({"t": round(time.monotonic(),3), "enc": fetched.get("encodedFps"), "grayMode": fetched.get("grayscaleMode"), "pipeline": fetched.get("h264Pipeline"), "streaming": fetched.get("streaming"), "lastFrameAgeMs": fetched.get("lastFrameAgeMs")})
+            stop_poll.wait(1.0)
+    poller = threading.Thread(target=poll_stats, daemon=True); poller.start()
     try:
         while True:
             frame = src.read()
@@ -102,11 +112,6 @@ def main():
                 stalled = True
                 break
             last_frame_at = now
-            if now - last_stats_at >= 1.0:
-                fetched = stats(a.hub_url)
-                if fetched:
-                    st = fetched
-                last_stats_at = now
             if first is None:
                 first = now
             if measure_start is None:
@@ -121,7 +126,7 @@ def main():
             if now - measure_start >= a.seconds:
                 break
     finally:
-        src.close()
+        stop_poll.set(); poller.join(timeout=2); src.close()
     enc = st.get("encodedFps", st.get("currentFps"))
     try:
         enc = float(enc) if enc is not None else None
@@ -136,6 +141,8 @@ def main():
     bright_med = statistics.median(brights) if brights else None
     if a.min_bright and (bright_med is None or bright_med < a.min_bright): verdict = f"INVALID dark bright_median={bright_med} < {a.min_bright}"
     print(json.dumps({
+        "scope": {"host": socket.gethostname(), "python": platform.python_version(), "hub_url": a.hub_url, "camera_id": a.camera_id, "target_fps": a.fps, "seconds": a.seconds, "warmup": a.warmup, "torch_delay": a.torch_delay, "started_at": datetime.datetime.now(datetime.timezone.utc).isoformat()},
+        "stats_history": stats_history,
         "label": a.label, "res": a.res, "mode": a.mode, "torch": a.torch, "stats": st, "warmup_frames_discarded": warm,
         "frames": len(arrivals), "elapsed": round(elapsed, 3),
         "enc_fps": enc, "dec_fps": round(dec, 2),
