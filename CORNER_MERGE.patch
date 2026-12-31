@@ -1,5 +1,5 @@
 diff --git a/corner_capture.py b/corner_capture.py
-index 168f35c..23ef00a 100644
+index 168f35c..c3471ec 100644
 --- a/corner_capture.py
 +++ b/corner_capture.py
 @@ -23,7 +23,22 @@ from pathlib import Path
@@ -298,6 +298,105 @@ index 168f35c..23ef00a 100644
      marker_checker = marker_checker or default_marker_checker
      if args.seconds is None:
          args.seconds = 60.0 if kind == "sustained" else 5.0
+@@ -1118,98 +920,3 @@ def _summary(session, session_dir, status, completed, failed, skipped):
+         "failed": failed,
+         "skipped": skipped,
+     }
+-
+-
+-# --- CLI ----------------------------------------------------------------------
+-
+-def _add_common(parser):
+-    parser.add_argument("--hub-url", default=DEFAULT_HUB_URL,
+-                        help="CommandHub base URL (default %(default)s)")
+-    parser.add_argument("--camera-id", default=None,
+-                        help="CommandHub camera id (default: saved machine config)")
+-    parser.add_argument("--device-name", default="galaxy",
+-                        help="device name for filenames (default %(default)s)")
+-    parser.add_argument("--video-dir", default="videos",
+-                        help="videos folder (default %(default)s)")
+-    parser.add_argument("--fps", type=int, default=30,
+-                        help="requested fps (default %(default)s)")
+-    parser.add_argument("--warmup-seconds", type=float, default=1.0,
+-                        help="discard this much stream first (default %(default)s)")
+-    parser.add_argument("--seconds", type=float, default=None,
+-                        help="record seconds per cell (quality 5, sustained 60)")
+-    parser.add_argument("--cooldown-seconds", type=float, default=60.0,
+-                        help="sustained cooldown between runs (default %(default)s)")
+-    parser.add_argument("--group-cooldown-seconds", type=float, default=60.0,
+-                        help="cooldown before the last resolution group")
+-    parser.add_argument("--resolutions", default=None,
+-                        help="comma-separated subset, e.g. 640x480,960x720")
+-    parser.add_argument("--bitrates", default=None,
+-                        help="comma-separated Mbps subset, e.g. 2,4,8")
+-    parser.add_argument("--marker-area", default=None,
+-                        help="board size WxH mm; required for sustained "
+-                             "(VisionPipeline step), optional otherwise, "
+-                             "stored in session")
+-    parser.add_argument("--session-dir", default=None,
+-                        help="resume this existing session folder")
+-    parser.add_argument("--idle-timeout", type=float, default=10.0,
+-                        help="fail a cell after this long without data")
+-    parser.add_argument("--reverse-order", action="store_true",
+-                        help="quality: flip bitrate/transport order per "
+-                             "group (second pass cancels order drift)")
+-    parser.add_argument("--no-marker-check", action="store_true",
+-                        help="skip the per-group marker bootstrap check")
+-
+-
+-def build_parser():
+-    parser = argparse.ArgumentParser(
+-        description="Capture corner-deviation test sessions from CommandHub."
+-    )
+-    subparsers = parser.add_subparsers(dest="kind", required=True)
+-    for kind, help_text in (
+-        ("quality", "55 quality captures + 5 raw drift repeats"),
+-        ("sustained", "15 sustained fps runs, stats JSON only"),
+-        ("smoke-test", "one cell per transport at 640x480 + raw 4000x3000"),
+-    ):
+-        sub = subparsers.add_parser(kind, help=help_text)
+-        _add_common(sub)
+-    return parser
+-
+-
+-def main(argv=None, **deps):
+-    parser = build_parser()
+-    args = parser.parse_args(argv)
+-    if not args.camera_id:
+-        args.camera_id = machine_config.load_camera_id()
+-    if not args.camera_id:
+-        parser.error("--camera-id is required (no saved camera in machine config)")
+-    if args.fps <= 0:
+-        parser.error("--fps must be positive")
+-    try:
+-        corner_session.parse_resolutions(args.resolutions)
+-        corner_session.parse_bitrates(args.bitrates)
+-        corner_session.parse_marker_area(args.marker_area)
+-    except ValueError as exc:
+-        parser.error(str(exc))
+-
+-    def request_stop(_signum, _frame):
+-        raise KeyboardInterrupt
+-
+-    try:
+-        signal.signal(signal.SIGTERM, request_stop)
+-    except (ValueError, OSError):
+-        pass
+-    try:
+-        summary = run_session(args, args.kind, **deps)
+-    except CaptureError as exc:
+-        print(f"error: {exc}", file=sys.stderr)
+-        return 1
+-    print(
+-        f"{summary['status']}: {summary['completed']} captured, "
+-        f"{summary['failed']} failed, {summary['skipped']} skipped "
+-        f"({summary['session_dir']})"
+-    )
+-    return 0 if summary["status"] == "complete" else 1
+-
+-
+-if __name__ == "__main__":
+-    raise SystemExit(main())
 diff --git a/h264_utils.py b/h264_utils.py
 new file mode 100644
 index 0000000..49dd6df
@@ -1092,3 +1191,390 @@ index 0000000..49dd6df
 +                stats.frame_times.append(now)
 +
 +
+diff --git a/record_video.py b/record_video.py
+index e4690c8..7ef505d 100644
+--- a/record_video.py
++++ b/record_video.py
+@@ -10,6 +10,11 @@ from __future__ import annotations
+ 
+ import argparse
+ import datetime
++import tempfile
++import os
++import json
++import subprocess
++import shlex
+ import math
+ import signal
+ import sys
+@@ -20,8 +25,9 @@ import cv2
+ 
+ import argv_config
+ import camera_select
++import corner_capture
+ import discovery
+-import phone_record
++from h264_utils import DEFAULT_PHONE_DIR, DEFAULT_PHONE_HOST, PHONE_RESULT_PREFIX, PhoneRecordError
+ import setup_config
+ import sources
+ import video_fixtures
+@@ -108,7 +114,7 @@ def build_parser():
+     parser.add_argument(
+         "--phone",
+         nargs="?",
+-        const=phone_record.DEFAULT_PHONE_HOST,
++        const=DEFAULT_PHONE_HOST,
+         metavar="SSH_HOST",
+         help=(
+             "record on the Termux phone over SSH and copy the clip back to "
+@@ -118,10 +124,10 @@ def build_parser():
+     )
+     parser.add_argument(
+         "--phone-dir",
+-        default=phone_record.DEFAULT_PHONE_DIR,
++        default=DEFAULT_PHONE_DIR,
+         help=(
+             f"VisionGraph directory on the phone "
+-            f"(default {phone_record.DEFAULT_PHONE_DIR})"
++            f"(default {DEFAULT_PHONE_DIR})"
+         ),
+     )
+     parser.add_argument(
+@@ -251,7 +257,7 @@ def record(args):
+             local_video_dir = video_fixtures.resolve_video_dir(args.video_dir)
+         except (OSError, ValueError) as exc:
+             raise RecordingError(f"invalid video folder: {exc}") from exc
+-        return phone_record.record_on_phone(args, local_video_dir)
++        return record_on_phone(args, local_video_dir)
+     if args.hub_url:
+         discovery.use_static_url(args.hub_url)
+     cameras = camera_select.get_cameras()
+@@ -413,7 +419,105 @@ def record(args):
+     return 0
+ 
+ 
++# --- corner sessions (moved from corner_capture CLI) ---
++# --- CLI ----------------------------------------------------------------------
++
++def _add_corner_common(parser):
++    parser.add_argument("--hub-url", default=corner_capture.DEFAULT_HUB_URL,
++                        help="CommandHub base URL (default %(default)s)")
++    parser.add_argument("--camera-id", default=None,
++                        help="CommandHub camera id (default: saved machine config)")
++    parser.add_argument("--device-name", default="galaxy",
++                        help="device name for filenames (default %(default)s)")
++    parser.add_argument("--video-dir", default="videos",
++                        help="videos folder (default %(default)s)")
++    parser.add_argument("--fps", type=int, default=30,
++                        help="requested fps (default %(default)s)")
++    parser.add_argument("--warmup-seconds", type=float, default=1.0,
++                        help="discard this much stream first (default %(default)s)")
++    parser.add_argument("--seconds", type=float, default=None,
++                        help="record seconds per cell (quality 5, sustained 60)")
++    parser.add_argument("--cooldown-seconds", type=float, default=60.0,
++                        help="sustained cooldown between runs (default %(default)s)")
++    parser.add_argument("--group-cooldown-seconds", type=float, default=60.0,
++                        help="cooldown before the last resolution group")
++    parser.add_argument("--resolutions", default=None,
++                        help="comma-separated subset, e.g. 640x480,960x720")
++    parser.add_argument("--bitrates", default=None,
++                        help="comma-separated Mbps subset, e.g. 2,4,8")
++    parser.add_argument("--marker-area", default=None,
++                        help="board size WxH mm; required for sustained "
++                             "(VisionPipeline step), optional otherwise, "
++                             "stored in session")
++    parser.add_argument("--session-dir", default=None,
++                        help="resume this existing session folder")
++    parser.add_argument("--idle-timeout", type=float, default=10.0,
++                        help="fail a cell after this long without data")
++    parser.add_argument("--reverse-order", action="store_true",
++                        help="quality: flip bitrate/transport order per "
++                             "group (second pass cancels order drift)")
++    parser.add_argument("--no-marker-check", action="store_true",
++                        help="skip the per-group marker bootstrap check")
++
++
++def build_corner_parser():
++    parser = argparse.ArgumentParser(
++        description="Capture corner-deviation test sessions from CommandHub."
++    )
++    subparsers = parser.add_subparsers(dest="kind", required=True)
++    for kind, help_text in (
++        ("quality", "55 quality captures + 5 raw drift repeats"),
++        ("sustained", "15 sustained fps runs, stats JSON only"),
++        ("smoke-test", "one cell per transport at 640x480 + raw 4000x3000"),
++    ):
++        sub = subparsers.add_parser(kind, help=help_text)
++        _add_corner_common(sub)
++    return parser
++
++
++def run_corner(argv=None, **deps):
++    parser = build_corner_parser()
++    args = parser.parse_args(argv)
++    if not args.camera_id:
++        import machine_config as _mc
++        args.camera_id = _mc.load_camera_id()
++    if not args.camera_id:
++        parser.error("--camera-id is required (no saved camera in machine config)")
++    if args.fps <= 0:
++        parser.error("--fps must be positive")
++    try:
++        corner_capture.corner_session.parse_resolutions(args.resolutions)
++        corner_capture.corner_session.parse_bitrates(args.bitrates)
++        corner_capture.corner_session.parse_marker_area(args.marker_area)
++    except ValueError as exc:
++        parser.error(str(exc))
++
++    def request_stop(_signum, _frame):
++        raise KeyboardInterrupt
++
++    try:
++        signal.signal(signal.SIGTERM, request_stop)
++    except (ValueError, OSError):
++        pass
++    try:
++        summary = corner_capture.run_session(args, args.kind, **deps)
++    except corner_capture.CaptureError as exc:
++        print(f"error: {exc}", file=sys.stderr)
++        return 1
++    print(
++        f"{summary['status']}: {summary['completed']} captured, "
++        f"{summary['failed']} failed, {summary['skipped']} skipped "
++        f"({summary['session_dir']})"
++    )
++    return 0 if summary["status"] == "complete" else 1
++
++
++
+ def main(argv=None):
++    argv = list(sys.argv[1:] if argv is None else argv)
++    if "--corner" in argv:
++        argv.remove("--corner")
++        return run_corner(argv)
+     parser = build_parser()
+     args = parser.parse_args(argv)
+     _validate_numbers(parser, args)
+@@ -429,3 +533,208 @@ def main(argv=None):
+ 
+ if __name__ == "__main__":
+     raise SystemExit(main())
++
++
++# --- PC-side phone orchestration (moved from phone_record.py) ---
++def _remote_dir_expr(remote_dir):
++    text = str(remote_dir)
++    if text == "~":
++        return "$HOME"
++    if text.startswith("~/"):
++        rest = text[2:]
++        return "$HOME/" + shlex.quote(rest) if rest else "$HOME"
++    return shlex.quote(text)
++
++
++def _phone_ssh_prefix(port=None):
++    command = ["ssh"]
++    if port:
++        command.extend(["-p", str(port)])
++    return command
++
++
++def _phone_scp_prefix(port=None):
++    command = ["scp"]
++    if port:
++        command.extend(["-P", str(port)])
++    return command
++
++
++def build_remote_capture_command(args):
++    marker_width, marker_height = args.marker_area
++    capture_args = [
++        "python3",
++        "termux/phone_record.py",
++        "--camera-id",
++        str(args.camera_id),
++        "--seconds",
++        f"{float(args.seconds):g}",
++        "--fps",
++        f"{float(args.fps):g}",
++        "--bitrate",
++        str(int(args.bitrate)),
++        "--marker-area",
++        f"{float(marker_width):g}x{float(marker_height):g}",
++    ]
++    if getattr(args, "res", None):
++        capture_args.extend(["--res", str(args.res)])
++    if getattr(args, "hub_url", None):
++        capture_args.extend(["--hub-url", str(args.hub_url)])
++    capture_command = " ".join(shlex.quote(part) for part in capture_args)
++    directory = _remote_dir_expr(args.phone_dir)
++    return (
++        f"cd {directory} && "
++        "paused=0; "
++        "if command -v visiongraph-service >/dev/null 2>&1 && "
++        "visiongraph-service status 2>/dev/null | "
++        "grep -q 'viewer is running'; then "
++        "visiongraph-service stop >/dev/null 2>&1 && paused=1; fi; "
++        "cleanup() { if [ \"$paused\" = 1 ]; then paused=0; "
++        "visiongraph-service start >/dev/null 2>&1 || true; fi; }; "
++        "trap cleanup EXIT; trap 'cleanup; exit 130' INT TERM; "
++        f"{capture_command}"
++    )
++
++
++def _unique_local_video(folder, remote_video_path):
++    folder = Path(folder)
++    name = Path(remote_video_path).name
++    video = folder / name
++    stem = video.stem
++    suffix = video.suffix or ".mp4"
++    counter = 1
++    while video.exists() or video.with_suffix(".json").exists():
++        video = folder / f"{stem}-{counter}{suffix}"
++        counter += 1
++    return video
++
++
++def record_on_phone(
++    args,
++    local_video_dir,
++    *,
++    popen=subprocess.Popen,
++    runner=subprocess.run,
++    printer=print,
++):
++    host = str(args.phone)
++    port = getattr(args, "phone_port", None)
++    remote_command = build_remote_capture_command(args)
++    ssh_command = _phone_ssh_prefix(port) + [host, remote_command]
++    printer(f"[phone] recording on {host} via Termux...", flush=True)
++    try:
++        process = popen(
++            ssh_command,
++            stdout=subprocess.PIPE,
++            stderr=subprocess.STDOUT,
++            text=True,
++            bufsize=1,
++        )
++    except FileNotFoundError as exc:
++        raise PhoneRecordError(f"ssh not found: {exc}") from exc
++
++    result = None
++    if process.stdout is not None:
++        for line in process.stdout:
++            if line.startswith(PHONE_RESULT_PREFIX):
++                payload = line[len(PHONE_RESULT_PREFIX) :].strip()
++                try:
++                    result = json.loads(payload)
++                except ValueError as exc:
++                    raise PhoneRecordError(
++                        f"phone recorder returned invalid result JSON: {exc}"
++                    ) from exc
++            else:
++                printer(line, end="", flush=True)
++    returncode = process.wait()
++    if not isinstance(result, dict):
++        raise PhoneRecordError(
++            f"phone recording failed on {host} (ssh exit code {returncode})"
++        )
++    for key in ("video_path", "sidecar_path", "work_dir"):
++        if not isinstance(result.get(key), str) or not result[key]:
++            raise PhoneRecordError(f"phone recorder result is missing {key}")
++
++    folder = Path(local_video_dir).expanduser()
++    try:
++        folder.mkdir(parents=True, exist_ok=True)
++    except OSError as exc:
++        raise PhoneRecordError(f"cannot create video folder {folder}: {exc}") from exc
++    local_video = _unique_local_video(folder, result["video_path"])
++    local_sidecar = local_video.with_suffix(".json")
++
++    copies = (
++        (result["video_path"], local_video, "video"),
++        (result["sidecar_path"], local_sidecar, "metadata sidecar"),
++    )
++    created = []
++    try:
++        for remote_path, local_path, label in copies:
++            printer(f"[phone] copying {label} from {host}...", flush=True)
++            command = _phone_scp_prefix(port) + [
++                f"{host}:{remote_path}",
++                str(local_path),
++            ]
++            try:
++                completed = runner(
++                    command,
++                    check=False,
++                    capture_output=True,
++                    text=True,
++                )
++            except FileNotFoundError as exc:
++                raise PhoneRecordError(f"scp not found: {exc}") from exc
++            if completed.returncode != 0:
++                detail = (completed.stderr or completed.stdout or "").strip()
++                raise PhoneRecordError(
++                    f"could not copy {label} from {host}"
++                    + (f": {detail}" if detail else "")
++                )
++            created.append(local_path)
++    except Exception:
++        for path in created:
++            try:
++                path.unlink()
++            except OSError:
++                pass
++        raise
++
++    metadata = result.get("metadata") if isinstance(result.get("metadata"), dict) else {}
++    printer(
++        f"Saved {metadata.get('frames', '?')} frames "
++        f"({float(metadata.get('seconds') or 0):.2f}s realtime video, "
++        f"{float(metadata.get('fps') or 0):.3f} fps, "
++        f"{float(metadata.get('delivery_fps') or 0):.2f} fps delivered) to "
++        f"{local_video}",
++        flush=True,
++    )
++    printer(f"Metadata: {local_sidecar}", flush=True)
++
++    if getattr(args, "keep_phone_files", False):
++        printer(f"Phone recording files kept at {result['work_dir']}", flush=True)
++    else:
++        cleanup_command = _phone_ssh_prefix(port) + [
++            host,
++            "rm -rf -- " + shlex.quote(result["work_dir"]),
++        ]
++        try:
++            cleaned = runner(
++                cleanup_command,
++                check=False,
++                capture_output=True,
++                text=True,
++            )
++            if cleaned.returncode != 0:
++                detail = (cleaned.stderr or cleaned.stdout or "").strip()
++                printer(
++                    f"warning: could not remove phone recording directory "
++                    f"{result['work_dir']}" + (f": {detail}" if detail else ""),
++                    flush=True,
++                )
++        except FileNotFoundError as exc:
++            raise PhoneRecordError(f"ssh not found while cleaning up: {exc}") from exc
++    return returncode
++
++
++if __name__ == "__main__":
++    raise SystemExit(main())
+diff --git a/tests/test_corner_capture.py b/tests/test_corner_capture.py
+index 5d42421..ed6d3ea 100644
+--- a/tests/test_corner_capture.py
++++ b/tests/test_corner_capture.py
+@@ -521,7 +521,8 @@ class PreflightTests(unittest.TestCase):
+ 
+ class CliTests(unittest.TestCase):
+     def test_parser_defaults(self):
+-        parser = corner_capture.build_parser()
++        import record_video
++        parser = record_video.build_corner_parser()
+         args = parser.parse_args(["quality"])
+         self.assertEqual(args.hub_url, "http://127.0.0.1:8080")
+         self.assertIsNone(args.camera_id)
